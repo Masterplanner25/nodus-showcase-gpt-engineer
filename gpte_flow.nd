@@ -1,0 +1,88 @@
+// gpte_flow.nd — GPT Engineer's code-generation pipeline, expressed as a Nodus flow.
+//
+// The ORIGINAL (gpt_engineer/core/default/{simple_agent,steps}.py — a few hundred
+// lines of hand-rolled orchestration) becomes:
+//   * one `workflow` for `init`  (gen_code -> gen_entrypoint -> execute)
+//   * one bounded loop for `improve`  (the diff self-correction loop)
+//
+// What stays in the HOST (host.py): the model call, the prompt-to-files / diff
+// parsing, and disk I/O. Those are the application's *content*. Nodus owns the
+// *flow*: sequencing, dependencies, checkpoints, shared memory, the human gate,
+// and the bounded retry loop.
+
+import "std:memory" as memory
+import "std:subprocess" as subprocess
+
+// ---- prompts are plain data here (was: preprompts/ + setup_sys_prompt()) -------
+fn code_system() {
+    return "You are a senior engineer. Emit each file as a titled block."
+}
+fn entrypoint_system() {
+    return "Emit one bash script that installs deps and runs the app."
+}
+fn improve_system() {
+    return "You are editing existing code. Reply ONLY with diffs."
+}
+
+// ---- init: build a new codebase ------------------------------------------------
+// was: SimpleAgent.init() -> gen_code() + gen_entrypoint(), then execute_entrypoint()
+workflow build_app {
+    step gen_code {
+        let chat = llm(code_system(), user_prompt())
+        let files = parse_files(chat)
+        memory.put("files", files)
+        memory.put("code_log", chat)        // was: memory.log(CODE_GEN_LOG_FILE, ...)
+        checkpoint "code_generated"          // crash-resumable boundary (snapshot)
+        return file_count(files)
+    }
+    step gen_entrypoint after gen_code {
+        let files = memory.get("files")
+        let chat = llm(entrypoint_system(), files_summary(files))
+        files["entrypoint.sh"] = extract_code(chat)
+        memory.put("files", files)
+        checkpoint "entrypoint_generated"
+        return "entrypoint.sh"
+    }
+    step execute after gen_entrypoint {
+        let files = memory.get("files")
+        write_files(workdir(), files)        // was: execution_env.upload(files)
+        if (confirm("bash entrypoint.sh")) {  // was: input("Y/n") human gate
+            let r = subprocess.shell("cd \(workdir()) && bash entrypoint.sh", {})
+            return r.exit_code
+        }
+        return "skipped"
+    }
+}
+
+// ---- improve: bounded diff self-correction ------------------------------------
+// was: steps._improve_loop()  (while errors and retries < MAX_EDIT_REFINEMENT_STEPS)
+fn improve_app(instruction) {
+    let files = memory.get("files")
+    // improve_user() sends the CURRENT files + the request to the model — faithful
+    // to GPT Engineer's improve (files_dict.to_chat() + prompt).
+    let res = apply_diffs(files, parse_diffs(llm(improve_system(), improve_user(files, instruction))))
+    files = res["files"]
+    let errors = res["errors"]
+    let retries = 0i
+    while (len(errors) > 0i && retries < 3i) {   // MAX_EDIT_REFINEMENT_STEPS = 3
+        let fix = apply_diffs(files, parse_diffs(llm(improve_system(), improve_user(files, retry_note(errors)))))
+        files = fix["files"]
+        errors = fix["errors"]
+        retries = retries + 1i
+    }
+    memory.put("files", files)
+    return {"retries": retries, "remaining_errors": len(errors)}
+}
+
+// ---- main ----------------------------------------------------------------------
+let built = run_workflow(build_app)
+print("init: \(built["steps"]) step(s), \(built["failed"]) failed")
+
+let instr = improve_instruction()
+if (len(instr) > 0i) {
+    let imp = improve_app(instr)
+    print("improve: \(imp["retries"]) refinement pass(es), \(imp["remaining_errors"]) error(s) left")
+}
+
+write_files(workdir(), memory.get("files"))
+print("wrote \(file_count(memory.get("files"))) file(s) to \(workdir())")

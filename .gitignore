@@ -1,0 +1,15 @@
+# generated at run time
+output/
+output_*/
+.resume/
+.nodus/
+
+# tooling caches
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+
+# environments
+venv/
+.venv/
