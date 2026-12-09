@@ -11,10 +11,11 @@ this module provides the real implementations behind them.
 
 Selected automatically by host.py when a provider is configured (an API key env or
 a compat base URL). Returns None when no provider is set, so the keyless mock runs.
+Needs packages requirements.txt does not install; see "Real model" in the README.
 
 Provider selection (first match wins):
-  ANTHROPIC_API_KEY  -> anthropic   (pip install anthropic)
-  OPENAI_API_KEY     -> openai      (pip install openai)
+  ANTHROPIC_API_KEY  -> anthropic   (pip install "nodus-llm[anthropic]>=0.3.0")
+  OPENAI_API_KEY     -> openai      (pip install "nodus-llm[openai]")
   GPTE_LLM_BASE_URL  -> compat      (local/OpenAI-compatible endpoint)
 Optional: GPTE_MODEL overrides the model id.
 """
@@ -23,18 +24,15 @@ import os
 import re
 import sys
 
-sys.path.insert(0, r"C:\codev\gpt engineer\gpt-engineer")  # GPT Engineer's real parsers
-sys.path.insert(0, r"C:\dev\nodus-llm")                     # the model layer
-
-from gpt_engineer.core.default.paths import PREPROMPTS_PATH           # noqa: E402
-from gpt_engineer.core.preprompts_holder import PrepromptsHolder      # noqa: E402
-from gpt_engineer.core.chat_to_files import (                         # noqa: E402
+from gpt_engineer.core.default.paths import PREPROMPTS_PATH
+from gpt_engineer.core.preprompts_holder import PrepromptsHolder
+from gpt_engineer.core.chat_to_files import (
     chat_to_files_dict,
     parse_diffs as _gpte_parse_diffs,
     apply_diffs as _gpte_apply_diffs,
 )
-from gpt_engineer.core.files_dict import FilesDict, file_to_lines_dict  # noqa: E402
-from nodus_llm.profile import CredentialProfile                       # noqa: E402
+from gpt_engineer.core.files_dict import FilesDict, file_to_lines_dict
+from nodus_llm.profile import CredentialProfile
 
 _PP = PrepromptsHolder(PREPROMPTS_PATH).get_preprompts()
 
@@ -124,7 +122,7 @@ def adapters_for(provider):
 
     def apply_diffs(files: dict, chat: str) -> dict:
         fd = FilesDict(files)
-        diffs = _gpte_parse_diffs(chat, diff_timeout=3)
+        diffs = _gpte_parse_diffs(chat)
         errors = []
         for _, diff in diffs.items():
             if not diff.is_new_file() and diff.filename_pre in fd:

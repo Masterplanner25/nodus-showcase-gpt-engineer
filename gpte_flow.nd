@@ -47,7 +47,7 @@ workflow build_app {
         let files = memory.get("files")
         write_files(workdir(), files)        // was: execution_env.upload(files)
         if (confirm("bash entrypoint.sh")) {  // was: input("Y/n") human gate
-            let r = subprocess.shell("cd \(workdir()) && bash entrypoint.sh", {})
+            let r = subprocess.shell("bash entrypoint.sh", {"cwd": workdir()})
             return r.exit_code
         }
         return "skipped"
@@ -75,14 +75,20 @@ fn improve_app(instruction) {
 }
 
 // ---- main ----------------------------------------------------------------------
-let built = run_workflow(build_app)
-print("init: \(built["steps"]) step(s), \(built["failed"]) failed")
+// In main(), not at the top level: to resume a crashed run Nodus rebuilds this
+// program by running its top level again, and it skips main().
+fn main() {
+    let built = run_workflow(build_app)
+    print("init: \(built["steps"]) step(s), \(built["failed"]) failed")
 
-let instr = improve_instruction()
-if (len(instr) > 0i) {
-    let imp = improve_app(instr)
-    print("improve: \(imp["retries"]) refinement pass(es), \(imp["remaining_errors"]) error(s) left")
+    let instr = improve_instruction()
+    if (len(instr) > 0i) {
+        let imp = improve_app(instr)
+        print("improve: \(imp["retries"]) refinement pass(es), \(imp["remaining_errors"]) error(s) left")
+    }
+
+    write_files(workdir(), memory.get("files"))
+    print("wrote \(file_count(memory.get("files"))) file(s) to \(workdir())")
 }
 
-write_files(workdir(), memory.get("files"))
-print("wrote \(file_count(memory.get("files"))) file(s) to \(workdir())")
+main()

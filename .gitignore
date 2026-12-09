@@ -13,3 +13,6 @@ __pycache__/
 # environments
 venv/
 .venv/
+
+# local working notes
+Session Handoff Summary.md

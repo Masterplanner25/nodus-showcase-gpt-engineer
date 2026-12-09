@@ -1,224 +1,177 @@
 """
-resume_demo.py — prove the checkpoint claim: a crashed build RESUMES instead of
-restarting, and does not redo the expensive model call for the already-completed
-step. This makes concrete the README line "Nodus adds something the original
-lacks: checkpoint boundaries make the build resumable" (matrix #9/#10).
-
-`gpte_flow.nd` is UNCHANGED. The resume is orchestrated entirely in the host —
-which is exactly the runtime/content split the showcase is about: the *runtime*
-supplies the durable `checkpoint` boundary (written to `.nodus/graphs/<id>.json`
-the instant it executes, surviving a hard crash); the *host* supplies the content
-persistence (a snapshot of `std:memory` + the model responses) that a real
-deployment layers on, since `std:memory` is process-local RAM.
+resume_demo.py — a crashed build RESUMES instead of restarting, and does not
+redo the expensive model call for the step that had already finished.
 
 Two real OS processes:
 
-  Phase 1 (--phase 1):  runs gpte_flow.nd. gen_code completes and the runtime
-     durably checkpoints "code_generated". At the very next step (gen_entrypoint)
-     the process is HARD-KILLED with os._exit — no finally, no graceful cleanup,
-     a genuine crash. Just before dying it flushes the host content snapshot.
+  Phase 1 runs gpte_flow.nd. gen_code completes; at the next step's model call
+     the process is hard-killed with os._exit (no finally, no cleanup).
 
-  Phase 2 (--phase 2):  a fresh process. Reads the runtime's durable checkpoint
-     to confirm the build reached "code_generated", restores the host snapshot,
-     and replays the flow. gen_code's model call is served from the checkpoint
-     snapshot (0 live calls — the completed work is not redone); gen_entrypoint,
-     which the crash never reached, runs for the first time; the build completes.
+  Phase 2 is a fresh process. It asks Nodus to resume the stored run. Nodus
+     rebuilds the program, sees that gen_code is complete, and runs only what is
+     left: gen_entrypoint and execute.
+
+Who does what:
+
+  * The RUNTIME stores the run (which steps finished, and what they returned) and
+    decides what is left. Nothing here caches or replays a model response.
+  * The HOST carries std:memory across, because that is process-local RAM and is
+    not part of a stored run. It saves a snapshot and loads it again.
 
 Run:
-    PYTHONPATH="C:/dev/Coding Language/src" "C:/dev/.../python.exe" resume_demo.py
+    pip install -r requirements.txt
+    python resume_demo.py
 """
 
-import hashlib
+import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 
-sys.path.insert(0, "C:/dev/Coding Language/src")
+from nodus.runtime.embedding import NodusRuntime
+from nodus.services.memory_runtime import MemoryStore
+from nodus.tooling.runner import resume_workflow_in_vm
+from nodus_lang_workflow.runner import WorkflowFrameworkRunner
+from nodus_lang_workflow.store import SQLiteWorkflowStore
+
+import host
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "output_resume")
-STATE = os.path.join(HERE, ".resume")          # host content snapshot (memory + model cache)
-GRAPHS = os.path.join(HERE, ".nodus", "graphs")  # runtime's durable checkpoints
-MEM_SNAPSHOT = os.path.join(STATE, "memory.json")
-LLM_CACHE = os.path.join(STATE, "llm_cache.json")
+STATE = os.path.join(HERE, ".resume")            # what the host saves, plus the run store
+MEMORY = os.path.join(STATE, "memory.json")
+RUNS_DB = os.path.join(STATE, "runs.sqlite3")
+GRAPHS = os.path.join(HERE, ".nodus", "graphs")  # what the runtime saves
+CRASH_EXIT = 137
 
-# Deterministic mock model output (same shape as host.py's mock, so results match).
-CODE_RESPONSE = (
-    "FILE: main.py\n<<<\n"
-    "def add(task, tasks):\n    tasks.append(task)\n    return tasks\n\n"
-    "def main():\n    tasks = []\n    add('demo', tasks)\n    print(tasks)\n\n"
-    "if __name__ == '__main__':\n    main()\n>>>\n"
-    "FILE: README.md\n<<<\n# Todo\nA tiny todo CLI.\n>>>\n"
-)
-ENTRYPOINT_RESPONSE = "<<<\n#!/usr/bin/env bash\npython3 main.py\n>>>\n"
+# A live process holds a claim on its run, so two processes cannot both resume it.
+# A dead one's claim has to expire first. The default is 30 s; the demo waits 1.
+CLAIM_TTL_MS = 1000
 
 
-# ---- content parsers (identical to host.py — application content, not runtime) ----
-def parse_files(chat):
-    files, blocks = {}, chat.split("FILE: ")
-    for b in blocks:
-        b = b.strip()
-        if not b or "<<<" not in b:
-            continue
-        name, rest = b.split("\n", 1)
-        files[name.strip()] = rest.split("<<<", 1)[1].split(">>>", 1)[0].strip("\n")
-    return files
+def build_runtime(llm, store: MemoryStore) -> NodusRuntime:
+    runner = WorkflowFrameworkRunner(SQLiteWorkflowStore(RUNS_DB, claim_ttl_ms=CLAIM_TTL_MS))
+    rt = NodusRuntime(timeout_ms=None, max_steps=None, allowed_paths=[OUT],
+                      memory_store=store, workflow_runner=runner)
+    diff = host.DiffEngine()
+    reg = rt.register_function
+    reg("user_prompt", lambda: host.PROMPT, arity=0)
+    reg("workdir", lambda: OUT, arity=0)
+    reg("improve_instruction", lambda: "", arity=0)   # skip improve: the demo is the build
+    reg("llm", llm, arity=2)
+    reg("parse_files", host.parse_files, arity=1)
+    reg("extract_code", host.extract_code, arity=1)
+    reg("file_count", host.file_count, arity=1)
+    reg("files_summary", host.files_summary, arity=1)
+    reg("write_files", host.write_files, arity=2)
+    reg("confirm", lambda command: False, arity=1)
+    reg("parse_diffs", diff.parse_diffs, arity=1)
+    reg("apply_diffs", diff.apply_diffs, arity=2)
+    reg("improve_user", host.improve_user_mock, arity=2)
+    reg("retry_note", diff.retry_note, arity=1)
+    return rt
 
 
-def extract_code(chat):
-    return chat.split("<<<", 1)[1].split(">>>", 1)[0].strip("\n") if "<<<" in chat else chat.strip()
-
-
-def write_files(workdir, files):
-    os.makedirs(workdir, exist_ok=True)
-    for n, b in files.items():
-        with open(os.path.join(workdir, n), "w", encoding="utf-8") as fh:
-            fh.write(b)
-    return len(files)
-
-
-def _key(system, user):
-    return hashlib.sha256((system + "\x00" + user).encode()).hexdigest()
-
-
-def _load_cache():
-    return json.load(open(LLM_CACHE)) if os.path.exists(LLM_CACHE) else {}
-
-
-# ---- the durable checkpoint the RUNTIME wrote (read via its on-disk artifact) ----
-def read_runtime_checkpoint():
-    import glob
-    cps = sorted(glob.glob(os.path.join(GRAPHS, "*.checkpoint.json")), key=os.path.getmtime)
-    if not cps:
-        return None
-    data = json.load(open(cps[-1]))
-    labels = [c.get("label") for c in data.get("checkpoints", []) if isinstance(c, dict)]
-    return {"graph_id": data.get("graph_id"), "labels": labels, "path": cps[-1]}
+def say(text: str) -> None:
+    # Straight to the OS: the runtime captures a print made inside a step, and a
+    # crash would lose it.
+    os.write(1, (text + "\n").encode())
 
 
 # ================================ PHASE 1 (crash) ================================
-def phase1():
-    import shutil
+def phase1() -> int:
     for d in (STATE, OUT, os.path.join(HERE, ".nodus")):
         shutil.rmtree(d, ignore_errors=True)
-    os.makedirs(STATE, exist_ok=True)
+    os.makedirs(STATE)
 
-    import nodus.services.memory_runtime as mr
-    from nodus.runtime.embedding import NodusRuntime
+    store, model = MemoryStore(), host.make_llm()
 
-    cache, live = {}, {"n": 0}
+    def llm(system: str, user: str) -> str:
+        if "bash script" in system:          # gen_entrypoint: the crash point
+            with open(MEMORY, "w", encoding="utf-8") as fh:
+                json.dump(store.snapshot(), fh)
+            say("[phase1] gen_code done; CRASHING in gen_entrypoint")
+            os._exit(CRASH_EXIT)
+        return model(system, user)
 
-    def llm(system, user):
-        # gen_code: compute + record the response into the durable cache.
-        if "senior engineer" in system:
-            live["n"] += 1
-            cache[_key(system, user)] = CODE_RESPONSE
-            json.dump(cache, open(LLM_CACHE, "w"))
-            return CODE_RESPONSE
-        # gen_entrypoint: the crash point. gen_code's "code_generated" checkpoint is
-        # already durably on disk. Flush the host content snapshot, then HARD-CRASH.
-        if "bash script" in system:
-            json.dump(mr.GLOBAL_MEMORY_STORE.snapshot(), open(MEM_SNAPSHOT, "w"))
-            # Write to the raw OS fd: prints inside a step are captured by the
-            # runtime's stdout buffer and would be lost when we os._exit.
-            os.write(2, b"[phase1] gen_code done + checkpointed; flushed snapshot; CRASHING now\n")
-            os._exit(137)   # SIGKILL-style: no finally, no cleanup - a real crash
-        return ""
-
-    rt = NodusRuntime(timeout_ms=None, max_steps=None, allow_subprocess=True, allowed_paths=[OUT])
-    _register(rt, llm)
-    print("[phase1] starting build (will crash at gen_entrypoint)", flush=True)
-    rt.run_file(os.path.join(HERE, "gpte_flow.nd"))
-    print("[phase1] UNEXPECTED: build finished without crashing", flush=True)
+    say("[phase1] starting build")
+    build_runtime(llm, store).run_file(os.path.join(HERE, "gpte_flow.nd"))
+    say("[phase1] UNEXPECTED: the build finished without crashing")
     return 1
 
 
-# ================================ PHASE 2 (resume) ==============================
-def phase2():
-    import nodus.services.memory_runtime as mr
-    from nodus.runtime.embedding import NodusRuntime
+# ================================ PHASE 2 (resume) ===============================
+def resume(rt: NodusRuntime, run_id: str) -> dict:
+    """Resume the stored run, waiting out the dead process's claim on it."""
+    deadline = time.monotonic() + 15
+    while True:
+        result, _ = resume_workflow_in_vm(rt.new_vm(), run_id, timeout_ms=None)
+        claimed = not result["ok"] and "already claimed" in result["error"]["message"]
+        if not claimed or time.monotonic() > deadline:
+            return result
+        time.sleep(0.1)
 
-    cp = read_runtime_checkpoint()
-    if cp is None or "code_generated" not in cp["labels"]:
-        print("[phase2] no durable 'code_generated' checkpoint found - nothing to resume", flush=True)
+
+def phase2() -> int:
+    found = glob.glob(os.path.join(GRAPHS, "*.checkpoint.json"))
+    if len(found) != 1:
+        say(f"[phase2] expected one stored run, found {len(found)}")
         return 1
-    print(f"[phase2] found runtime checkpoint {cp['graph_id']}: labels={cp['labels']}", flush=True)
-    print(f"[phase2]   (durable artifact: {os.path.relpath(cp['path'], HERE)})", flush=True)
+    with open(found[0], encoding="utf-8") as fh:
+        saved = json.load(fh)
+    labels = [c["label"] for c in saved["checkpoints"]]
+    say(f"[phase2] found run {saved['graph_id']}: checkpoints={labels}")
 
-    # Restore the host content snapshot the crashed process flushed at the checkpoint.
-    snap = json.load(open(MEM_SNAPSHOT)) if os.path.exists(MEM_SNAPSHOT) else {}
-    mr.GLOBAL_MEMORY_STORE.load_snapshot(snap)
-    print(f"[phase2] restored std:memory snapshot: keys={list(snap.keys())}", flush=True)
+    store = MemoryStore()
+    with open(MEMORY, encoding="utf-8") as fh:
+        store.load_snapshot(json.load(fh))
+    say(f"[phase2] restored std:memory: keys={store.keys()}")
 
-    cache = _load_cache()
-    live = {"code": 0, "entrypoint": 0}
+    calls, model = {"gen_code": 0, "gen_entrypoint": 0}, host.make_llm()
 
-    def llm(system, user):
-        k = _key(system, user)
-        if "senior engineer" in system:
-            if k in cache:                      # served from the checkpoint snapshot
-                return cache[k]
-            live["code"] += 1                    # would be a live model call (should NOT happen)
-            return CODE_RESPONSE
-        if "bash script" in system:
-            live["entrypoint"] += 1              # first time this step ever runs
-            return ENTRYPOINT_RESPONSE
-        return ""
+    def llm(system: str, user: str) -> str:
+        calls["gen_entrypoint" if "bash script" in system else "gen_code"] += 1
+        return model(system, user)
 
-    rt = NodusRuntime(timeout_ms=None, max_steps=None, allow_subprocess=True, allowed_paths=[OUT])
-    _register(rt, llm)
-    print("[phase2] replaying flow from the checkpoint ...", flush=True)
-    result = rt.run_file(os.path.join(HERE, "gpte_flow.nd"))
-    sys.stdout.write(result.get("stdout", ""))
+    rt = build_runtime(llm, store)
+    result = resume(rt, saved["graph_id"])
     rt.shutdown()
+    if not result["ok"]:
+        say(f"[phase2] resume failed: {result['error']['message']}")
+        return 1
 
     produced = sorted(os.listdir(OUT)) if os.path.isdir(OUT) else []
-    print(f"[phase2] live model calls this run -> gen_code: {live['code']} (recovered), "
-          f"gen_entrypoint: {live['entrypoint']} (new)", flush=True)
-    print(f"[phase2] produced files: {produced}", flush=True)
-    ok = live["code"] == 0 and "entrypoint.sh" in produced and result.get("ok")
-    print("RESUME:", "PASS - resumed from checkpoint, expensive step not redone" if ok else "FAIL")
+    say(f"[phase2] steps: {result['result']['statuses']}")
+    say(f"[phase2] model calls this run: gen_code {calls['gen_code']} (already done), "
+        f"gen_entrypoint {calls['gen_entrypoint']} (new)")
+    say(f"[phase2] produced files: {produced}")
+    ok = (calls == {"gen_code": 0, "gen_entrypoint": 1}
+          and produced == ["README.md", "entrypoint.sh", "main.py"])
+    say("RESUME: PASS - the runtime resumed the build; gen_code was not redone"
+        if ok else "RESUME: FAIL")
     return 0 if ok else 1
 
 
-def _register(rt, llm):
-    reg = rt.register_function
-    reg("user_prompt", lambda: "Build a tiny command-line todo app in Python.", arity=0)
-    reg("workdir", lambda: OUT, arity=0)
-    reg("improve_instruction", lambda: "", arity=0)   # skip improve — focus on resume
-    reg("llm", llm, arity=2)
-    reg("parse_files", parse_files, arity=1)
-    reg("extract_code", extract_code, arity=1)
-    reg("file_count", lambda f: len(f), arity=1)
-    reg("files_summary", lambda f: "Existing files: " + ", ".join(sorted(f)), arity=1)
-    reg("write_files", write_files, arity=2)
-    reg("confirm", lambda c: False, arity=1)
-    reg("parse_diffs", lambda c: [c], arity=1)
-    reg("apply_diffs", lambda f, d: {"files": f, "errors": []}, arity=2)
-    reg("improve_user", lambda f, i: i, arity=2)
-    reg("retry_note", lambda e: "[retry]", arity=1)
-
-
 # ================================ orchestrator ==================================
-def main():
+def main() -> int:
     if "--phase" in sys.argv:
-        phase = sys.argv[sys.argv.index("--phase") + 1]
-        return phase1() if phase == "1" else phase2()
+        return phase1() if sys.argv[sys.argv.index("--phase") + 1] == "1" else phase2()
 
-    py = sys.executable
-    env = dict(os.environ, PYTHONPATH="C:/dev/Coding Language/src")
-    print("=" * 70, flush=True)
-    print("PHASE 1 - build, then hard-crash after the 'code_generated' checkpoint", flush=True)
-    print("=" * 70, flush=True)
-    p1 = subprocess.run([py, __file__, "--phase", "1"], env=env)
-    print(f"[driver] phase 1 exited with code {p1.returncode} (137 = crashed as designed)\n", flush=True)
+    def run(phase: str) -> int:
+        # cwd=HERE: the runtime keeps its .nodus/ directory under the cwd.
+        return subprocess.run([sys.executable, os.path.abspath(__file__), "--phase", phase],
+                              cwd=HERE).returncode
 
-    print("=" * 70, flush=True)
-    print("PHASE 2 - fresh process: resume from the durable checkpoint", flush=True)
-    print("=" * 70, flush=True)
-    p2 = subprocess.run([py, __file__, "--phase", "2"], env=env)
-    return p2.returncode
+    say("PHASE 1 - build, and crash after gen_code")
+    code = run("1")
+    say(f"[driver] phase 1 exited with code {code} ({CRASH_EXIT} = crashed as designed)\n")
+    if code != CRASH_EXIT:
+        return 1
+    say("PHASE 2 - a fresh process resumes the run")
+    return run("2")
 
 
 if __name__ == "__main__":

@@ -1,81 +1,58 @@
-"""
-test_real_wiring.py — prove the REAL path works end-to-end through Nodus without
-a paid API. Injects a fake provider that returns genuine GPT-Engineer-format
-output; everything else is the real path: real preprompts, real chat_to_files /
-diff parsers, and the unchanged gpte_flow.nd.
+"""The real content layer, end to end through Nodus, with only the model faked.
 
-    PYTHONPATH="C:/dev/Coding Language/src" "C:/dev/Coding Language/.venv/Scripts/python.exe" test_real_wiring.py
+Uses GPT Engineer's own preprompts and its chat_to_files / diff parsers. Skipped
+without them: see "Real model" in the README for the install. CI installs them.
 """
 
-import os
-import sys
+import pathlib
 
-sys.path.insert(0, "C:/dev/Coding Language/src")
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import pytest
 
-from nodus.runtime.embedding import NodusRuntime  # noqa: E402
+pytest.importorskip("gpt_engineer")
+pytest.importorskip("regex")
+pytest.importorskip("nodus_llm")
+
 import gpte_real  # noqa: E402
+import host  # noqa: E402
+from nodus.runtime.embedding import NodusRuntime  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "output_realtest")
+HERE = pathlib.Path(__file__).resolve().parent
 
 
 class FakeProvider:
     """Returns real GPT-Engineer-format responses, keyed by which step is calling."""
+
     def __init__(self):
-        self.code_done = False
+        self.systems = []
 
     def chat(self, messages, **kwargs):
-        user = messages[-1]["content"]
-        if "Request:" in user:                       # improve step -> a new-file diff
+        self.systems.append(messages[0]["content"])
+        if "Request:" in messages[-1]["content"]:    # improve: a new-file diff
             return "```diff\n--- /dev/null\n+++ notes.md\n@@ -0,0 +1,1 @@\n+# notes\n```\n"
-        if not self.code_done:                       # gen_code -> FILE_FORMAT response
-            self.code_done = True
+        if len(self.systems) == 1:                   # gen_code: FILE_FORMAT
             return "main.py\n```python\nprint('hello from real parsers')\n```\n"
         return "```bash\n#!/usr/bin/env bash\npython main.py\n```\n"  # gen_entrypoint
 
 
-def main() -> int:
-    adapters = gpte_real.adapters_for(FakeProvider())  # the REAL content layer
-
-    rt = NodusRuntime(timeout_ms=None, max_steps=None, allowed_paths=[OUT])
+def test_the_real_parsers_and_prompts_work_through_the_flow(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)     # keeps .nodus/ out of the checkout
+    out, provider = tmp_path / "out", FakeProvider()
+    rt = NodusRuntime(timeout_ms=None, max_steps=None, allowed_paths=[str(out)])
     reg = rt.register_function
     reg("user_prompt", lambda: "Build a hello script.", arity=0)
-    reg("workdir", lambda: OUT, arity=0)
+    reg("workdir", lambda: str(out), arity=0)
     reg("improve_instruction", lambda: "Add a notes file.", arity=0)
     reg("retry_note", lambda errors: "[retry] " + "; ".join(errors), arity=1)
     reg("confirm", lambda cmd: False, arity=1)
+    reg("write_files", host.write_files, arity=2)
+    arity = {"llm": 2, "apply_diffs": 2, "improve_user": 2}
+    for name, fn in gpte_real.adapters_for(provider).items():
+        reg(name, fn, arity=arity.get(name, 1))
 
-    def write_files(workdir, files):
-        os.makedirs(workdir, exist_ok=True)
-        for name, body in files.items():
-            with open(os.path.join(workdir, name), "w", encoding="utf-8") as fh:
-                fh.write(body)
-        return len(files)
-    reg("write_files", write_files, arity=2)
-
-    reg("llm", adapters["llm"], arity=2)
-    reg("parse_files", adapters["parse_files"], arity=1)
-    reg("extract_code", adapters["extract_code"], arity=1)
-    reg("file_count", adapters["file_count"], arity=1)
-    reg("files_summary", adapters["files_summary"], arity=1)
-    reg("parse_diffs", adapters["parse_diffs"], arity=1)
-    reg("apply_diffs", adapters["apply_diffs"], arity=2)
-    reg("improve_user", adapters["improve_user"], arity=2)
-
-    result = rt.run_file(os.path.join(HERE, "gpte_flow.nd"))
+    result = rt.run_file(str(HERE / "gpte_flow.nd"))
     rt.shutdown()
-    sys.stdout.write(result.get("stdout", ""))
-    if not result.get("ok"):
-        print("FAIL:", result.get("error"), file=sys.stderr)
-        return 1
 
-    produced = sorted(os.listdir(OUT)) if os.path.isdir(OUT) else []
-    print("produced files:", produced)
-    ok = "main.py" in produced and "entrypoint.sh" in produced and "notes.md" in produced
-    print("REAL WIRING:", "PASS" if ok else "FAIL")
-    return 0 if ok else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    assert result["ok"], result["error"]
+    assert sorted(p.name for p in out.iterdir()) == ["entrypoint.sh", "main.py", "notes.md"]
+    assert "hello from real parsers" in (out / "main.py").read_text(encoding="utf-8")
+    assert len(provider.systems[0]) > 500   # GPT Engineer's preprompt, not the flow's one-liner

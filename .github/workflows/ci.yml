@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  # `test` is the required status check on `master`. Rename the job and the
+  # protection rule has to change with it, or every PR waits forever.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # actions/checkout v4.3.1
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # actions/setup-python v5.6.0
+        with:
+          # The last one listed becomes `python`. 3.10 is nodus-lang's floor.
+          python-version: |
+            3.13
+            3.12
+            3.11
+            3.10
+
+      # From PyPI, exactly as the README tells a reader to install it. A
+      # nodus-lang release that breaks the demo shows up here.
+      - name: Install
+        run: python -m pip install -r requirements.txt pytest ruff==0.17.6
+
+      - name: Ruff
+        run: python -m ruff check --select E4,E7,E9,F .
+
+      # Runs both demos, the crash and resume included. test_real_wiring.py is
+      # for the next step.
+      - name: Run the demos (3.10 to 3.13)
+        run: |
+          for v in 3.10 3.11 3.12 3.13; do
+            python$v -m pip install --quiet -r requirements.txt pytest
+            python$v -m pytest -q test_showcase.py
+          done
+
+      # The README's real-model install, without a key. The imports first, so a
+      # missing package fails instead of skipping the test. 3.12 because
+      # nodus-llm needs 3.11 and gpt-engineer refuses 3.13.
+      - name: The real parsers and prompts (3.12)
+        run: |
+          python3.12 -m pip install --quiet "nodus-llm[anthropic]>=0.3.0" regex
+          python3.12 -m pip install --quiet --no-deps gpt-engineer==0.3.1
+          python3.12 -c "import gpte_real"
+          python3.12 -m pytest -q test_real_wiring.py
