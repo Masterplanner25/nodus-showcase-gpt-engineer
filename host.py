@@ -8,22 +8,20 @@ no API key and produces the same output every time. To use a real model, see
 `make_llm()` and the README (wire nodus-llm).
 
 Run:
-    PYTHONPATH="C:/dev/Coding Language/src" "C:/dev/Coding Language/.venv/Scripts/python.exe" host.py
+    pip install -r requirements.txt
+    python host.py
 
 Env knobs:
     GPTE_PROMPT   = the build prompt           (default: a tiny Python todo CLI)
     GPTE_IMPROVE  = the improve instruction     (default: add a docstring)
-    GPTE_EXECUTE  = "1" to actually run the entrypoint via Nodus's sandboxed
-                    subprocess builtin (default: off — the human gate declines)
+    GPTE_EXECUTE  = "1" to run the generated entrypoint with your own permissions,
+                    unsandboxed (default: off — the human gate declines)
 """
 
 import os
 import sys
 
-# Dev source must win over any installed nodus-lang (see CLAUDE.md).
-sys.path.insert(0, "C:/dev/Coding Language/src")
-
-from nodus.runtime.embedding import NodusRuntime  # noqa: E402
+from nodus.runtime.embedding import NodusRuntime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(HERE, "output")
@@ -31,6 +29,7 @@ OUTPUT_DIR = os.path.join(HERE, "output")
 PROMPT = os.environ.get("GPTE_PROMPT", "Build a tiny command-line todo app in Python.")
 IMPROVE = os.environ.get("GPTE_IMPROVE", "Add a module docstring to main.py.")
 EXECUTE = os.environ.get("GPTE_EXECUTE") == "1"
+PROVIDER_KEYS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GPTE_LLM_BASE_URL")
 
 
 # ---------------------------------------------------------------------------
@@ -108,11 +107,17 @@ class DiffEngine:
 
 
 def write_files(workdir: str, files: dict) -> int:
-    os.makedirs(workdir, exist_ok=True)
+    # The names come from the model, and this is Python, so the runtime's
+    # allowed_paths does not apply. Check every name before writing any file.
+    root = os.path.realpath(workdir)
+    paths = {name: os.path.realpath(os.path.join(root, name)) for name in files}
+    for name, path in paths.items():
+        if not path.startswith(root + os.sep):
+            raise ValueError(f"refusing to write outside {workdir}: {name!r}")
+    os.makedirs(root, exist_ok=True)
     for name, body in files.items():
-        path = os.path.join(workdir, name)
-        os.makedirs(os.path.dirname(path), exist_ok=True) if os.path.dirname(name) else None
-        with open(path, "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.dirname(paths[name]), exist_ok=True)
+        with open(paths[name], "w", encoding="utf-8") as fh:
             fh.write(body)
     return len(files)
 
@@ -136,15 +141,18 @@ def main() -> int:
     rt = NodusRuntime(
         timeout_ms=None,        # long-lived embedder, not `nodus run` (EMBED-001)
         max_steps=None,
-        allow_subprocess=True,  # only used if GPTE_EXECUTE=1
+        allow_subprocess=EXECUTE,
         allowed_paths=[OUTPUT_DIR],
     )
 
     # Select REAL (nodus-llm + GPT Engineer's real parsers) unless GPTE_MOCK=1.
     real = None
-    if os.environ.get("GPTE_MOCK") != "1":
-        import gpte_real
-        real = gpte_real.build_real()
+    if os.environ.get("GPTE_MOCK") != "1" and any(os.environ.get(k) for k in PROVIDER_KEYS):
+        try:
+            import gpte_real
+            real = gpte_real.build_real()
+        except ImportError as exc:
+            print(f"[host] real-model packages missing -> using the mock: {exc}", file=sys.stderr)
     mode = f"REAL ({real['provider']}:{real['model']})" if real else "MOCK (no API key)"
     print(f"[mode] {mode}")
 

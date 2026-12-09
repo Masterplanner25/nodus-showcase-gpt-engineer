@@ -1,0 +1,3 @@
+# The keyless demo needs nodus-lang alone. The floor is the version this was last
+# run against. No cap. For a real model, see the README.
+nodus-lang>=6.5.0
